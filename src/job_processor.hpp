@@ -1,0 +1,19 @@
+#pragma once
+
+#include <string>
+#include "redis_client.hpp"
+
+class JobProcessor {
+public:
+    explicit JobProcessor(RedisClient& redis) : redis_(redis) {}
+
+    // Process one job JSON; returns result JSON string.
+    std::string process(const std::string& jobJson);
+
+private:
+    RedisClient& redis_;
+
+    std::string handleThumbnail(const std::string& jobJson);
+    std::string handleTranscode(const std::string& jobJson);
+    std::string handleScoring(const std::string& jobJson);
+};
