@@ -1,3 +1,4 @@
+
 #pragma once
 
 #include <chrono>
@@ -25,18 +26,32 @@ public:
 private:
     template <typename... Args>
     static void log(const char* level, const char* fmt, Args... args) {
-        static std::mutex m;
-        std::lock_guard<std::mutex> lk(m);
+        static std::mutex mutex;
+        std::lock_guard<std::mutex> lock(mutex);
 
-        auto now = std::chrono::system_clock::now();
-        std::time_t t = std::chrono::system_clock::to_time_t(now);
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t timeValue =
+            std::chrono::system_clock::to_time_t(now);
 
-        char buf[32];
-        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+        std::tm timeInfo{};
 
-        std::printf("[%s] [%s] ", buf, level);
+        #ifdef _WIN32
+            localtime_s(&timeInfo, &timeValue);
+        #else
+            localtime_r(&timeValue, &timeInfo);
+        #endif
 
-        // ✅ Fix: args hone pe formatted output, warna safe %s
+        char timeBuffer[32]{};
+
+        std::strftime(
+            timeBuffer,
+            sizeof(timeBuffer),
+            "%Y-%m-%d %H:%M:%S",
+            &timeInfo
+        );
+
+        std::printf("[%s] [%s] ", timeBuffer, level);
+
         if constexpr (sizeof...(Args) > 0) {
             std::printf(fmt, args...);
         } else {
