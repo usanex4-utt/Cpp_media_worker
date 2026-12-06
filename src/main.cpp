@@ -1,61 +1,222 @@
+
 #include "redis_client.hpp"
 #include "job_processor.hpp"
 #include "logger.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
+#include <exception>
+#include <cerrno>
+#include <cstdio>
 
-int main() {
-    const char* url = std::getenv("REDIS_URL");
-    if (!url) {
-        Logger::error("REDIS_URL not set");
-        return 1;
+static std::string jsonEscape(const std::string& input) {
+    std::string output;
+
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"':  output += "\\\""; break;
+            case '\\': output += "\\\\"; break;
+            case '\n': output += "\\n";  break;
+            case '\r': output += "\\r";  break;
+            case '\t': output += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buffer[7];
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                    output += buffer;
+                } else {
+                    output += static_cast<char>(c);
+                }
+        }
     }
 
-    const std::string queue   = "usanex:jobs:media";
+    return output;
+}
+
+// Redis queue processing runs independently from the HTTP server.
+static void workerLoop(const std::string& url) {
+    const std::string queue = "usanex:jobs:media";
     const std::string results = "usanex:jobs:media:results";
 
-    Logger::info("media_worker starting, queue=%s", queue.c_str());
+    while (true) {
+        try {
+            Logger::info("Connecting to Redis...");
 
-    try {
-        RedisClient redis(url);
-        JobProcessor proc(redis);
+            RedisClient redis(url);
+            JobProcessor processor(redis);
 
-        while (true) {
-            std::string jobJson;
-            try {
-                jobJson = redis.blpop(queue, 5);
-            } catch (std::exception& e) {
-                Logger::error("BLPOP failed: %s", e.what());
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                continue;
+            Logger::info("Redis connected. Worker started.");
+
+            while (true) {
+                std::string jobJson;
+
+                try {
+                    jobJson = redis.blpop(queue, 5);
+                } catch (const std::exception& e) {
+                    Logger::error("BLPOP failed: %s", e.what());
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                    continue;
+                }
+
+                if (jobJson.empty()) {
+                    continue;
+                }
+
+                Logger::info("Processing job: %.200s", jobJson.c_str());
+
+                std::string resultJson;
+
+                try {
+                    resultJson = processor.process(jobJson);
+                } catch (const std::exception& e) {
+                    resultJson =
+                        std::string("{\"success\":false,\"error\":\"")
+                        + jsonEscape(e.what()) + "\"}";
+                }
+
+                try {
+                    redis.lpush(results, resultJson);
+                } catch (const std::exception& e) {
+                    Logger::error("LPUSH result failed: %s", e.what());
+                }
+
+                Logger::info("Result: %.200s", resultJson.c_str());
             }
-
-            if (jobJson.empty()) continue; // timeout
-
-            Logger::info("processing job: %.200s", jobJson.c_str());
-
-            std::string resultJson;
-            try {
-                resultJson = proc.process(jobJson);
-            } catch (std::exception& e) {
-                resultJson = std::string(R"({"success":false,"error":")")
-                             + e.what() + "\"}";
-            }
-
-            try {
-                redis.lpush(results, resultJson);
-            } catch (std::exception& e) {
-                Logger::error("LPUSH result failed: %s", e.what());
-            }
-
-            Logger::info("result: %.200s", resultJson.c_str());
+        } catch (const std::exception& e) {
+            Logger::error("Redis worker error: %s", e.what());
+            Logger::warn("Retrying Redis connection in 5 seconds...");
+            std::this_thread::sleep_for(std::chrono::seconds(5));
         }
-    } catch (std::exception& e) {
-        Logger::error("fatal: %s", e.what());
+    }
+}
+
+// Minimal HTTP response for Render health checks.
+static void sendHealthResponse(int client) {
+    const char* body =
+        "{\"status\":\"ok\",\"service\":\"usanex-media-worker\"}";
+
+    std::string response =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(std::strlen(body)) + "\r\n"
+        "Connection: close\r\n"
+        "\r\n" + body;
+
+    send(client, response.c_str(), response.size(), 0);
+}
+
+static int startHttpServer(int port) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (server < 0) {
+        Logger::error("Could not create HTTP socket: %s", std::strerror(errno));
+        return -1;
+    }
+
+    int reuse = 1;
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(static_cast<unsigned short>(port));
+
+    if (bind(server, reinterpret_cast<sockaddr*>(&address),
+             sizeof(address)) < 0) {
+        Logger::error("HTTP bind failed on port %d: %s",
+                      port, std::strerror(errno));
+        close(server);
+        return -1;
+    }
+
+    if (listen(server, 20) < 0) {
+        Logger::error("HTTP listen failed: %s", std::strerror(errno));
+        close(server);
+        return -1;
+    }
+
+    Logger::info("HTTP health server listening on port %d", port);
+
+    while (true) {
+        int client = accept(server, nullptr, nullptr);
+
+        if (client < 0) {
+            if (errno == EINTR) continue;
+
+            Logger::error("HTTP accept failed: %s", std::strerror(errno));
+            continue;
+        }
+
+        char request[2048]{};
+        recv(client, request, sizeof(request) - 1, 0);
+
+        if (std::strncmp(request, "GET /health ", 12) == 0 ||
+            std::strncmp(request, "GET / ", 6) == 0) {
+            sendHealthResponse(client);
+        } else {
+            const char* body = "{\"error\":\"Not found\"}";
+            std::string response =
+                "HTTP/1.1 404 Not Found\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: " + std::to_string(std::strlen(body)) + "\r\n"
+                "Connection: close\r\n\r\n" + body;
+
+            send(client, response.c_str(), response.size(), 0);
+        }
+
+        close(client);
+    }
+
+    close(server);
+    return 0;
+}
+
+int main() {
+    const char* redisUrl = std::getenv("REDIS_URL");
+
+    if (!redisUrl || std::strlen(redisUrl) == 0) {
+        Logger::error("REDIS_URL environment variable is not set");
         return 1;
     }
+
+    int port = 10000;
+    const char* portEnv = std::getenv("PORT");
+
+    if (portEnv && std::strlen(portEnv) > 0) {
+        char* end = nullptr;
+        long parsedPort = std::strtol(portEnv, &end, 10);
+
+        if (end == portEnv || *end != '\0' ||
+            parsedPort < 1 || parsedPort > 65535) {
+            Logger::error("Invalid PORT environment variable: %s", portEnv);
+            return 1;
+        }
+
+        port = static_cast<int>(parsedPort);
+    }
+
+    Logger::info("USANEX Media Worker starting...");
+    Logger::info("Redis queue: usanex:jobs:media");
+    Logger::info("HTTP port: %d", port);
+
+    const std::string redisUrlCopy(redisUrl);
+
+    std::thread worker(workerLoop, redisUrlCopy);
+    worker.detach();
+
+    // Main thread stays available for Render HTTP health checks.
+    if (startHttpServer(port) < 0) {
+        Logger::error("HTTP server failed to start");
+        return 1;
+    }
+
     return 0;
 }
