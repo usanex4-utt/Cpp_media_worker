@@ -1,4 +1,4 @@
-
+#include "feed_server.hpp"
 #include "redis_client.hpp"
 #include "job_processor.hpp"
 #include "logger.hpp"
@@ -212,6 +212,17 @@ int main() {
     std::thread worker(workerLoop, redisUrlCopy);
     worker.detach();
 
+    int feedPort = 9000;
+if (const char* fp = std::getenv("FEED_PORT")) {
+    feedPort = std::atoi(fp);
+}
+
+std::thread feedThread(
+    startFeedServer,
+    feedPort,
+    redisUrlCopy
+);
+feedThread.detach();
     // Main thread stays available for Render HTTP health checks.
     if (startHttpServer(port) < 0) {
         Logger::error("HTTP server failed to start");

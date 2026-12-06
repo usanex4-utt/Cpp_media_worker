@@ -44,6 +44,10 @@ public:
         const std::string& value
     );
 
+    // Redis GET
+    // Returns empty string when key does not exist.
+    std::string get(const std::string& key);
+
 private:
 
     // Redis connection URL

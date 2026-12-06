@@ -12,7 +12,7 @@ public:
 
 private:
     RedisClient& redis_;
-
+    std::string handleThumbnailBatch(const std::string& jobJson);
     std::string handleThumbnail(const std::string& jobJson);
     std::string handleTranscode(const std::string& jobJson);
     std::string handleScoring(const std::string& jobJson);

@@ -42,6 +42,7 @@ add_executable(media_worker
     src/main.cpp
     src/redis_client.cpp
     src/job_processor.cpp
+    src/feed_server.cpp  
 )
 
 # =========================================================

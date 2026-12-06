@@ -2,8 +2,6 @@
 #include "redis_client.hpp"
 #include "logger.hpp"
 
-#include <hiredis_ssl.h>
-
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -13,34 +11,64 @@
 #include <mutex>
 #include <string>
 
+#include <sys/time.h>
+
 namespace {
 
-// Initialize OpenSSL only once.
+// =========================================================
+// OPENSSL INITIALIZATION
+// =========================================================
+
 std::once_flag sslInitFlag;
 
-// Redis URL configuration
+// =========================================================
+// REDIS CONFIGURATION
+// =========================================================
+
 struct RedisConfig {
+
     std::string host;
     std::string username;
     std::string password;
+
     int port = 6379;
+
     bool tls = false;
 };
 
-// URL percent decoding
+// =========================================================
+// URL DECODING
+// =========================================================
+
 std::string urlDecode(const std::string& input) {
+
     std::string output;
 
     for (size_t i = 0; i < input.size(); ++i) {
+
         if (input[i] == '%' && i + 2 < input.size()) {
+
             try {
-                int value = std::stoi(input.substr(i + 1, 2), nullptr, 16);
+
+                int value = std::stoi(
+                    input.substr(i + 1, 2),
+                    nullptr,
+                    16
+                );
+
                 output += static_cast<char>(value);
+
                 i += 2;
+
             } catch (...) {
-                throw std::runtime_error("Invalid URL encoding");
+
+                throw std::runtime_error(
+                    "Invalid Redis URL encoding"
+                );
             }
+
         } else {
+
             output += input[i];
         }
     }
@@ -48,29 +76,44 @@ std::string urlDecode(const std::string& input) {
     return output;
 }
 
-// Parse redis:// and rediss:// URLs
+// =========================================================
+// PARSE REDIS URL
+// Supports redis:// and rediss://
+// =========================================================
+
 RedisConfig parseRedisUrl(const std::string& url) {
+
     RedisConfig config;
 
     size_t schemeEnd = url.find("://");
 
     if (schemeEnd == std::string::npos) {
-        throw std::runtime_error("Invalid Redis URL scheme");
+
+        throw std::runtime_error(
+            "Invalid Redis URL scheme"
+        );
     }
 
     std::string scheme = url.substr(0, schemeEnd);
 
     if (scheme == "rediss") {
+
         config.tls = true;
+
     } else if (scheme == "redis") {
+
         config.tls = false;
+
     } else {
-        throw std::runtime_error("Unsupported Redis URL scheme");
+
+        throw std::runtime_error(
+            "Unsupported Redis URL scheme"
+        );
     }
 
     std::string rest = url.substr(schemeEnd + 3);
 
-    // Remove optional database path and query parameters
+    // Remove database path and query parameters
     size_t pathPos = rest.find('/');
     size_t queryPos = rest.find('?');
 
@@ -80,57 +123,92 @@ RedisConfig parseRedisUrl(const std::string& url) {
         endPos = pathPos;
     }
 
-    if (queryPos != std::string::npos &&
-        (endPos == std::string::npos || queryPos < endPos)) {
+    if (
+        queryPos != std::string::npos &&
+        (
+            endPos == std::string::npos ||
+            queryPos < endPos
+        )
+    ) {
         endPos = queryPos;
     }
 
     std::string authority = rest.substr(0, endPos);
 
-    // Extract username/password
+    // Extract username and password
     size_t atPos = authority.rfind('@');
 
     if (atPos != std::string::npos) {
+
         std::string auth = authority.substr(0, atPos);
+
         authority = authority.substr(atPos + 1);
 
         size_t colon = auth.find(':');
 
         if (colon != std::string::npos) {
-            config.username = urlDecode(auth.substr(0, colon));
-            config.password = urlDecode(auth.substr(colon + 1));
+
+            config.username = urlDecode(
+                auth.substr(0, colon)
+            );
+
+            config.password = urlDecode(
+                auth.substr(colon + 1)
+            );
+
         } else {
+
             config.password = urlDecode(auth);
         }
     }
 
-    // Parse host and port (DNS hostname / IPv4)
+    // Extract host and port
     size_t colon = authority.rfind(':');
 
     if (colon != std::string::npos) {
+
         config.host = authority.substr(0, colon);
 
-        std::string portString = authority.substr(colon + 1);
+        std::string portString =
+            authority.substr(colon + 1);
 
         if (portString.empty()) {
-            throw std::runtime_error("Redis port is empty");
+
+            throw std::runtime_error(
+                "Redis port is empty"
+            );
         }
 
         size_t consumed = 0;
-        int port = std::stoi(portString, &consumed);
 
-        if (consumed != portString.size() ||
-            port < 1 || port > 65535) {
-            throw std::runtime_error("Invalid Redis port");
+        int port = std::stoi(
+            portString,
+            &consumed
+        );
+
+        if (
+            consumed != portString.size() ||
+            port < 1 ||
+            port > 65535
+        ) {
+
+            throw std::runtime_error(
+                "Invalid Redis port"
+            );
         }
 
         config.port = port;
+
     } else {
+
         config.host = authority;
     }
 
     if (config.host.empty()) {
-        throw std::runtime_error("Redis hostname is empty");
+
+        throw std::runtime_error(
+            "Redis hostname is empty"
+        );
     }
 
     return config;
@@ -138,50 +216,84 @@ RedisConfig parseRedisUrl(const std::string& url) {
 
 } // namespace
 
-// Constructor
+
+// =========================================================
+// CONSTRUCTOR
+// =========================================================
+
 RedisClient::RedisClient(const std::string& url)
-    : url_(url) {
+    : url_(url)
+{
     connect();
 }
 
-// Destructor
+
+// =========================================================
+// DESTRUCTOR
+// =========================================================
+
 RedisClient::~RedisClient() {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
     disconnect();
 }
 
-// Close Redis and TLS connections
+
+// =========================================================
+// DISCONNECT
+// =========================================================
+
 void RedisClient::disconnect() {
 
+    // Free Redis connection first.
     if (ctx_) {
+
         redisFree(ctx_);
+
         ctx_ = nullptr;
     }
 
+    // Then free TLS context.
     if (ssl_ctx_) {
+
         redisFreeSSLContext(ssl_ctx_);
+
         ssl_ctx_ = nullptr;
     }
 }
 
-// Establish Redis connection
+
+// =========================================================
+// CONNECT
+// =========================================================
+
 void RedisClient::connect() {
 
     disconnect();
 
     RedisConfig config = parseRedisUrl(url_);
 
-    // Initialize OpenSSL before creating TLS context.
+    // Initialize OpenSSL once.
     if (config.tls) {
-        std::call_once(sslInitFlag, []() {
-            if (redisInitOpenSSL() != REDIS_OK) {
-                throw std::runtime_error(
-                    "Failed to initialize Redis OpenSSL"
-                );
+
+        std::call_once(
+            sslInitFlag,
+            []() {
+
+                if (redisInitOpenSSL() != REDIS_OK) {
+
+                    throw std::runtime_error(
+                        "Failed to initialize Redis OpenSSL"
+                    );
+                }
             }
-        });
+        );
     }
 
-    struct timeval timeout;
+    // Connection timeout
+    timeval timeout{};
+
     timeout.tv_sec = 10;
     timeout.tv_usec = 0;
 
@@ -204,7 +316,10 @@ void RedisClient::connect() {
         );
     }
 
-    // TLS connection for Upstash / rediss://
+    // =====================================================
+    // TLS CONNECTION
+    // =====================================================
+
     if (config.tls) {
 
         redisSSLContextError sslError;
@@ -227,7 +342,12 @@ void RedisClient::connect() {
             );
         }
 
-        if (redisInitiateSSLWithContext(ctx_, ssl_ctx_) != REDIS_OK) {
+        if (
+            redisInitiateSSLWithContext(
+                ctx_,
+                ssl_ctx_
+            ) != REDIS_OK
+        ) {
 
             std::string error = ctx_->errstr;
 
@@ -238,10 +358,15 @@ void RedisClient::connect() {
             );
         }
 
-        Logger::info("Redis TLS connection established");
+        Logger::info(
+            "Redis TLS connection established"
+        );
     }
 
-    // Redis authentication
+    // =====================================================
+    // REDIS AUTHENTICATION
+    // =====================================================
+
     if (!config.password.empty()) {
 
         redisReply* authReply = nullptr;
@@ -299,26 +424,46 @@ void RedisClient::connect() {
             disconnect();
 
             throw std::runtime_error(
-                "Redis authentication rejected: " + authError
+                "Redis authentication rejected: " +
+                authError
             );
         }
 
-        Logger::info("Redis authentication successful");
+        Logger::info(
+            "Redis authentication successful"
+        );
     }
 
-    Logger::info("Redis connected successfully");
+    Logger::info(
+        "Redis connected successfully"
+    );
 }
 
-// Reconnect after connection failure
+
+// =========================================================
+// RECONNECT
+// =========================================================
+
 void RedisClient::reconnect() {
 
-    Logger::warn("Redis reconnecting...");
+    Logger::warn(
+        "Redis reconnecting..."
+    );
 
     disconnect();
+
     connect();
+
+    Logger::info(
+        "Redis reconnected successfully"
+    );
 }
 
-// Validate Redis response
+
+// =========================================================
+// CHECK REDIS RESPONSE
+// =========================================================
+
 void RedisClient::checkReply(
     redisReply* reply,
     const std::string& command
@@ -327,13 +472,16 @@ void RedisClient::checkReply(
     if (!reply) {
 
         std::string error =
-            ctx_ ? ctx_->errstr : "Redis context unavailable";
+            ctx_
+                ? ctx_->errstr
+                : "Redis context unavailable";
 
         try {
+
             reconnect();
+
         } catch (const std::exception& e) {
 
-            // FIX: Logger expects const char* format string.
             Logger::error(
                 "Redis reconnect failed: %s",
                 e.what()
@@ -348,7 +496,9 @@ void RedisClient::checkReply(
     if (reply->type == REDIS_REPLY_ERROR) {
 
         std::string error =
-            reply->str ? reply->str : "Unknown Redis error";
+            reply->str
+                ? reply->str
+                : "Unknown Redis error";
 
         freeReplyObject(reply);
 
@@ -358,11 +508,22 @@ void RedisClient::checkReply(
     }
 }
 
+
+// =========================================================
 // BLPOP
+// =========================================================
+
 std::string RedisClient::blpop(
     const std::string& key,
     int timeoutSeconds
 ) {
+
+    if (timeoutSeconds < 0) {
+
+        throw std::invalid_argument(
+            "BLPOP timeout cannot be negative"
+        );
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -382,15 +543,19 @@ std::string RedisClient::blpop(
 
     checkReply(reply, "BLPOP");
 
-    // NIL means normal timeout, not connection failure.
+    // Redis timeout returns NIL.
     if (reply->type == REDIS_REPLY_NIL) {
+
         freeReplyObject(reply);
+
         return "";
     }
 
-    if (reply->type != REDIS_REPLY_ARRAY ||
+    if (
+        reply->type != REDIS_REPLY_ARRAY ||
         reply->elements != 2 ||
-        !reply->element[1]) {
+        !reply->element[1]
+    ) {
 
         freeReplyObject(reply);
 
@@ -403,8 +568,12 @@ std::string RedisClient::blpop(
 
     std::string result;
 
-    if (value->str && value->len > 0) {
-        result.assign(value->str, value->len);
+    if (value->str) {
+
+        result.assign(
+            value->str,
+            value->len
+        );
     }
 
     freeReplyObject(reply);
@@ -412,7 +581,11 @@ std::string RedisClient::blpop(
     return result;
 }
 
+
+// =========================================================
 // LPUSH
+// =========================================================
+
 void RedisClient::lpush(
     const std::string& key,
     const std::string& value
@@ -440,7 +613,11 @@ void RedisClient::lpush(
     freeReplyObject(reply);
 }
 
+
+// =========================================================
 // SETEX
+// =========================================================
+
 void RedisClient::setex(
     const std::string& key,
     int ttl,
@@ -448,7 +625,10 @@ void RedisClient::setex(
 ) {
 
     if (ttl <= 0) {
-        throw std::runtime_error("SETEX TTL must be positive");
+
+        throw std::invalid_argument(
+            "SETEX TTL must be positive"
+        );
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -472,4 +652,67 @@ void RedisClient::setex(
     checkReply(reply, "SETEX");
 
     freeReplyObject(reply);
+}
+
+
+// =========================================================
+// GET
+// =========================================================
+
+std::string RedisClient::get(
+    const std::string& key
+) {
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // Reconnect if connection is unavailable.
+    if (!ctx_ || ctx_->err) {
+        reconnect();
+    }
+
+    // Execute Redis GET command.
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommand(
+            ctx_,
+            "GET %b",
+            key.data(),
+            key.size()
+        )
+    );
+
+    checkReply(reply, "GET");
+
+    std::string result;
+
+    // Redis returns NIL when key does not exist.
+    if (reply->type == REDIS_REPLY_NIL) {
+
+        freeReplyObject(reply);
+
+        return "";
+    }
+
+    // Redis GET should return a string.
+    if (
+        reply->type == REDIS_REPLY_STRING &&
+        reply->str
+    ) {
+
+        result.assign(
+            reply->str,
+            reply->len
+        );
+
+    } else {
+
+        freeReplyObject(reply);
+
+        throw std::runtime_error(
+            "GET returned an invalid response"
+        );
+    }
+
+    freeReplyObject(reply);
+
+    return result;
 }
