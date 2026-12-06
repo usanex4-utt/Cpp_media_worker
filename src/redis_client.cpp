@@ -2,13 +2,21 @@
 #include "redis_client.hpp"
 #include "logger.hpp"
 
+#include <hiredis_ssl.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
+#include <mutex>
+#include <string>
 
 namespace {
+
+// Initialize OpenSSL only once.
+std::once_flag sslInitFlag;
 
 // Redis URL configuration
 struct RedisConfig {
@@ -32,8 +40,6 @@ std::string urlDecode(const std::string& input) {
             } catch (...) {
                 throw std::runtime_error("Invalid URL encoding");
             }
-        } else if (input[i] == '+') {
-            output += ' ';
         } else {
             output += input[i];
         }
@@ -70,7 +76,10 @@ RedisConfig parseRedisUrl(const std::string& url) {
 
     size_t endPos = std::string::npos;
 
-    if (pathPos != std::string::npos) endPos = pathPos;
+    if (pathPos != std::string::npos) {
+        endPos = pathPos;
+    }
+
     if (queryPos != std::string::npos &&
         (endPos == std::string::npos || queryPos < endPos)) {
         endPos = queryPos;
@@ -95,8 +104,7 @@ RedisConfig parseRedisUrl(const std::string& url) {
         }
     }
 
-    // Parse host and port
-    // Supports normal DNS hostnames and IPv4 addresses.
+    // Parse host and port (DNS hostname / IPv4)
     size_t colon = authority.rfind(':');
 
     if (colon != std::string::npos) {
@@ -130,12 +138,13 @@ RedisConfig parseRedisUrl(const std::string& url) {
 
 } // namespace
 
+// Constructor
 RedisClient::RedisClient(const std::string& url)
     : url_(url) {
-
     connect();
 }
 
+// Destructor
 RedisClient::~RedisClient() {
     disconnect();
 }
@@ -161,6 +170,17 @@ void RedisClient::connect() {
 
     RedisConfig config = parseRedisUrl(url_);
 
+    // Initialize OpenSSL before creating TLS context.
+    if (config.tls) {
+        std::call_once(sslInitFlag, []() {
+            if (redisInitOpenSSL() != REDIS_OK) {
+                throw std::runtime_error(
+                    "Failed to initialize Redis OpenSSL"
+                );
+            }
+        });
+    }
+
     struct timeval timeout;
     timeout.tv_sec = 10;
     timeout.tv_usec = 0;
@@ -184,21 +204,22 @@ void RedisClient::connect() {
         );
     }
 
-    // Establish TLS for Upstash / rediss://
+    // TLS connection for Upstash / rediss://
     if (config.tls) {
 
         redisSSLContextError sslError;
 
         ssl_ctx_ = redisCreateSSLContext(
-            nullptr,             // CA file
-            nullptr,             // CA directory
-            nullptr,             // Client certificate
-            nullptr,             // Client key
-            config.host.c_str(), // TLS server name
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            config.host.c_str(),
             &sslError
         );
 
         if (!ssl_ctx_) {
+
             disconnect();
 
             throw std::runtime_error(
@@ -267,11 +288,14 @@ void RedisClient::connect() {
             std::string(authReply->str) == "OK";
 
         std::string authError =
-            authReply->str ? authReply->str : "Unknown AUTH error";
+            authReply->str
+                ? authReply->str
+                : "Unknown AUTH error";
 
         freeReplyObject(authReply);
 
         if (!authenticated) {
+
             disconnect();
 
             throw std::runtime_error(
@@ -291,11 +315,10 @@ void RedisClient::reconnect() {
     Logger::warn("Redis reconnecting...");
 
     disconnect();
-
     connect();
 }
 
-// Check Redis response
+// Validate Redis response
 void RedisClient::checkReply(
     redisReply* reply,
     const std::string& command
@@ -309,8 +332,11 @@ void RedisClient::checkReply(
         try {
             reconnect();
         } catch (const std::exception& e) {
+
+            // FIX: Logger expects const char* format string.
             Logger::error(
-                std::string("Redis reconnect failed: ") + e.what()
+                "Redis reconnect failed: %s",
+                e.what()
             );
         }
 
@@ -356,8 +382,7 @@ std::string RedisClient::blpop(
 
     checkReply(reply, "BLPOP");
 
-    // Redis returns NIL when the blocking timeout expires.
-    // This is normal, not a connection failure.
+    // NIL means normal timeout, not connection failure.
     if (reply->type == REDIS_REPLY_NIL) {
         freeReplyObject(reply);
         return "";
