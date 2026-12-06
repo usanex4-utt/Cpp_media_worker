@@ -1,38 +1,67 @@
-# ---- Stage 1: Build ----
+
+# =========================================================
+# STAGE 1: BUILD
+# =========================================================
+
 FROM ubuntu:24.04 AS build
 
-# apt-get update ko retry logic ke saath chalayein
-RUN for i in 1 2 3; do \
-        apt-get update && break || sleep 5; \
-    done \
-    && apt-get install -y \
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
         build-essential \
         cmake \
         pkg-config \
         libhiredis-dev \
+        libssl-dev \
         nlohmann-json3-dev \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+
 COPY . .
 
-# Build karein (CMakeLists.txt mein hiredis_ssl link hona chahiye)
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j
+# Configure
+RUN cmake -S . -B build \
+    -DCMAKE_BUILD_TYPE=Release
 
-# ---- Stage 2: Runtime ----
-FROM ubuntu:24.04
+# Compile
+RUN cmake --build build --parallel 2
 
-# Runtime dependencies install karein (galat package hata diya)
-RUN for i in 1 2 3; do \
-        apt-get update && break || sleep 5; \
-    done \
-    && apt-get install -y \
+# Verify executable
+RUN test -x /src/build/media_worker
+
+# Check dynamic libraries
+RUN ldd /src/build/media_worker
+
+
+# =========================================================
+# STAGE 2: RUNTIME
+# =========================================================
+
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
         ffmpeg \
         libhiredis1.1.0 \
         libssl3 \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /src/build/media_worker /usr/local/bin/media_worker
+# Application directory
+WORKDIR /app
 
+# Copy compiled binary
+COPY --from=build /src/build/media_worker \
+    /usr/local/bin/media_worker
+
+# Check runtime libraries
+RUN ldd /usr/local/bin/media_worker \
+    && ! ldd /usr/local/bin/media_worker | grep -q "not found"
+
+# Run worker
 CMD ["/usr/local/bin/media_worker"]
