@@ -1,42 +1,91 @@
+
 cmake_minimum_required(VERSION 3.20)
-project(usanex_media_worker CXX)
+
+project(usanex_media_worker LANGUAGES CXX)
+
+# =========================================================
+# C++ CONFIGURATION
+# =========================================================
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type")
 
 # =========================================================
-# hiredis — pkg-config se
+# DEPENDENCIES
 # =========================================================
+
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(HIREDIS REQUIRED hiredis)
 
-# =========================================================
-# nlohmann_json — CMake package se (Ubuntu/Debian default)
-# =========================================================
+# Hiredis
+pkg_check_modules(HIREDIS REQUIRED IMPORTED_TARGET hiredis)
+
+# OpenSSL
+find_package(OpenSSL REQUIRED)
+
+# JSON
 find_package(nlohmann_json REQUIRED)
 
-# =========================================================
-# Executable
-# =========================================================
-add_executable(media_worker
-  src/main.cpp
-  src/redis_client.cpp
-  src/job_processor.cpp
+# Hiredis SSL library
+find_library(HIREDIS_SSL_LIBRARY
+    NAMES hiredis_ssl
+    REQUIRED
 )
+
+# =========================================================
+# EXECUTABLE
+# =========================================================
+
+add_executable(media_worker
+    src/main.cpp
+    src/redis_client.cpp
+    src/job_processor.cpp
+)
+
+# =========================================================
+# INCLUDE DIRECTORIES
+# =========================================================
 
 target_include_directories(media_worker PRIVATE
-  ${HIREDIS_INCLUDE_DIRS}
-  src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+# =========================================================
+# LINK LIBRARIES
+# =========================================================
+
 target_link_libraries(media_worker PRIVATE
-  ${HIREDIS_LIBRARIES}
-  nlohmann_json::nlohmann_json
+    PkgConfig::HIREDIS
+    ${HIREDIS_SSL_LIBRARY}
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    nlohmann_json::nlohmann_json
 )
 
-target_compile_options(media_worker PRIVATE -Wall -Wextra -O2)
-target_link_libraries(media_worker PRIVATE
-  ${HIREDIS_LIBRARIES}
-  hiredis_ssl
-  nlohmann_json::nlohmann_json
+# =========================================================
+# COMPILER WARNINGS
+# =========================================================
+
+target_compile_options(media_worker PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
 )
+
+# =========================================================
+# INSTALL
+# =========================================================
+
+install(
+    TARGETS media_worker
+    RUNTIME DESTINATION bin
+)
+
+message(STATUS "======================================")
+message(STATUS "USANEX MEDIA WORKER CONFIGURATION")
+message(STATUS "C++ Standard: ${CMAKE_CXX_STANDARD}")
+message(STATUS "OpenSSL: ${OPENSSL_VERSION}")
+message(STATUS "Hiredis SSL: ${HIREDIS_SSL_LIBRARY}")
+message(STATUS "======================================")
