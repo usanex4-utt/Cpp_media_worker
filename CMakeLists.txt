@@ -22,6 +22,9 @@ find_package(PkgConfig REQUIRED)
 # Hiredis
 pkg_check_modules(HIREDIS REQUIRED IMPORTED_TARGET hiredis)
 
+# libcurl - HTTP/HTTPS downloads
+pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl)
+
 # OpenSSL
 find_package(OpenSSL REQUIRED)
 
@@ -42,7 +45,7 @@ add_executable(media_worker
     src/main.cpp
     src/redis_client.cpp
     src/job_processor.cpp
-    src/feed_server.cpp  
+    src/feed_server.cpp
 )
 
 # =========================================================
@@ -63,6 +66,7 @@ target_link_libraries(media_worker PRIVATE
     OpenSSL::SSL
     OpenSSL::Crypto
     nlohmann_json::nlohmann_json
+    PkgConfig::LIBCURL
 )
 
 # =========================================================

@@ -12,8 +12,16 @@ public:
 
 private:
     RedisClient& redis_;
+
     std::string handleThumbnailBatch(const std::string& jobJson);
     std::string handleThumbnail(const std::string& jobJson);
     std::string handleTranscode(const std::string& jobJson);
     std::string handleScoring(const std::string& jobJson);
+
+    // Download remote HTTP/HTTPS media to a local file.
+    bool downloadFile(
+        const std::string& url,
+        const std::string& outputPath
+    );
+
 };

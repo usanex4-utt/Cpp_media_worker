@@ -3,6 +3,7 @@
 #include "logger.hpp"
 
 #include <nlohmann/json.hpp>
+#include <curl/curl.h>
 
 #include <array>
 #include <cstdio>
@@ -13,7 +14,9 @@
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
+#include <fstream>
 #include <cerrno>
+#include <chrono>
 #include <sys/wait.h>
 
 using nlohmann::json;
@@ -32,7 +35,6 @@ struct CommandResult {
 CommandResult runCommand(const std::string& cmd) {
 
     CommandResult result;
-
     std::array<char, 4096> buffer{};
 
     FILE* pipe = popen(cmd.c_str(), "r");
@@ -101,13 +103,60 @@ bool executeFFmpeg(const std::string& command) {
     return result.exitCode == 0;
 }
 
+// =========================================================
+// CURL FILE WRITE CALLBACK
+// =========================================================
+
+size_t curlWriteCallback(
+    char* data,
+    size_t size,
+    size_t nmemb,
+    void* userdata
+) {
+
+    auto* file = static_cast<std::ofstream*>(userdata);
+
+    size_t bytes = size * nmemb;
+
+    file->write(
+        data,
+        static_cast<std::streamsize>(bytes)
+    );
+
+    return file->good() ? bytes : 0;
+}
+
+// =========================================================
+// CURL INITIALIZATION
+// =========================================================
+
+bool initializeCurl() {
+
+    static const CURLcode result =
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+
+    return result == CURLE_OK;
+}
+
+// =========================================================
+// CHECK REMOTE URL
+// =========================================================
+
+bool isRemoteUrl(const std::string& value) {
+
+    return value.rfind("https://", 0) == 0 ||
+           value.rfind("http://", 0) == 0;
+}
+
 } // namespace
 
 // =========================================================
 // MAIN JOB PROCESSOR
 // =========================================================
 
-std::string JobProcessor::process(const std::string& jobJson) {
+std::string JobProcessor::process(
+    const std::string& jobJson
+) {
 
     json job;
 
@@ -152,17 +201,62 @@ std::string JobProcessor::process(const std::string& jobJson) {
 std::string JobProcessor::handleThumbnail(
     const std::string& jobJson
 ) {
+    std::string downloadedInput;
 
     try {
-
         auto job = json::parse(jobJson);
 
         std::string input = job.value("inputPath", "");
         std::string output = job.value("outputPath", "");
 
         if (input.empty() || output.empty()) {
-
             return R"({"success":false,"error":"missing paths"})";
+        }
+
+        std::error_code ec;
+
+        // Download remote video before FFmpeg processing.
+        if (isRemoteUrl(input)) {
+            auto timestamp =
+                std::chrono::steady_clock::now()
+                    .time_since_epoch()
+                    .count();
+
+            std::filesystem::path outputPath(output);
+
+            std::filesystem::path parent = outputPath.parent_path();
+
+            if (!parent.empty()) {
+                std::filesystem::create_directories(parent, ec);
+
+                if (ec) {
+                    return R"({"success":false,"error":"failed to create output directory"})";
+                }
+            }
+
+            downloadedInput =
+                output + ".source_" + std::to_string(timestamp) + ".mp4";
+
+            if (!downloadFile(input, downloadedInput)) {
+                return R"({"success":false,"error":"remote video download failed"})";
+            }
+
+            input = downloadedInput;
+        }
+
+        std::filesystem::path outputPath(output);
+        std::filesystem::path parent = outputPath.parent_path();
+
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+
+            if (ec) {
+                if (!downloadedInput.empty()) {
+                    std::filesystem::remove(downloadedInput, ec);
+                }
+
+                return R"({"success":false,"error":"failed to create output directory"})";
+            }
         }
 
         std::string cmd =
@@ -173,6 +267,10 @@ std::string JobProcessor::handleThumbnail(
             " -loglevel error";
 
         bool ok = executeFFmpeg(cmd) && fileExists(output);
+
+        if (!downloadedInput.empty()) {
+            std::filesystem::remove(downloadedInput, ec);
+        }
 
         json result = {
             {"success", ok},
@@ -187,6 +285,11 @@ std::string JobProcessor::handleThumbnail(
         return result.dump();
 
     } catch (const std::exception& e) {
+        std::error_code ec;
+
+        if (!downloadedInput.empty()) {
+            std::filesystem::remove(downloadedInput, ec);
+        }
 
         json result = {
             {"success", false},
@@ -196,6 +299,157 @@ std::string JobProcessor::handleThumbnail(
         return result.dump();
     }
 }
+// =========================================================
+// DOWNLOAD REMOTE FILE USING LIBCURL
+// =========================================================
+
+bool JobProcessor::downloadFile(
+    const std::string& url,
+    const std::string& outputPath
+) {
+
+    if (!isRemoteUrl(url)) {
+        return false;
+    }
+
+    if (!initializeCurl()) {
+        return false;
+    }
+
+    CURL* curl = curl_easy_init();
+
+    if (!curl) {
+        return false;
+    }
+
+    std::ofstream file(
+        outputPath,
+        std::ios::binary | std::ios::trunc
+    );
+
+    if (!file.is_open()) {
+
+        curl_easy_cleanup(curl);
+
+        return false;
+    }
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_URL,
+        url.c_str()
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEFUNCTION,
+        curlWriteCallback
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEDATA,
+        &file
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_FOLLOWLOCATION,
+        1L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_MAXREDIRS,
+        5L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_CONNECTTIMEOUT,
+        20L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_TIMEOUT,
+        600L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_SSL_VERIFYPEER,
+        1L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_SSL_VERIFYHOST,
+        2L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_PROTOCOLS_STR,
+        "http,https"
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_REDIR_PROTOCOLS_STR,
+        "http,https"
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_USERAGENT,
+        "USANEX-MediaWorker/1.0"
+    );
+
+    CURLcode result = curl_easy_perform(curl);
+
+    long statusCode = 0;
+
+    curl_easy_getinfo(
+        curl,
+        CURLINFO_RESPONSE_CODE,
+        &statusCode
+    );
+
+    file.flush();
+
+    bool writeOk = file.good();
+
+    file.close();
+
+    curl_easy_cleanup(curl);
+
+    std::error_code ec;
+
+    if (
+        result != CURLE_OK ||
+        statusCode < 200 ||
+        statusCode >= 300 ||
+        !writeOk
+    ) {
+
+        std::filesystem::remove(outputPath, ec);
+
+        return false;
+    }
+
+    auto downloadedSize =
+        std::filesystem::file_size(outputPath, ec);
+
+    if (ec || downloadedSize == 0) {
+
+        std::filesystem::remove(outputPath, ec);
+
+        return false;
+    }
+
+    return true;
+}
 
 // =========================================================
 // BATCH THUMBNAILS
@@ -204,6 +458,8 @@ std::string JobProcessor::handleThumbnail(
 std::string JobProcessor::handleThumbnailBatch(
     const std::string& jobJson
 ) {
+
+    std::string downloadedInput;
 
     try {
 
@@ -224,18 +480,16 @@ std::string JobProcessor::handleThumbnailBatch(
             return R"({"success":false,"error":"invalid reelId"})";
         }
 
-        if (!std::filesystem::exists(input)) {
-
-            return R"({"success":false,"error":"input file not found"})";
-        }
-
         // -------------------------------------------------
         // CREATE OUTPUT DIRECTORY
         // -------------------------------------------------
 
         std::error_code ec;
 
-        std::filesystem::create_directories(outputDir, ec);
+        std::filesystem::create_directories(
+            outputDir,
+            ec
+        );
 
         if (ec) {
 
@@ -245,6 +499,61 @@ std::string JobProcessor::handleThumbnailBatch(
             };
 
             return result.dump();
+        }
+
+        // -------------------------------------------------
+        // DOWNLOAD REMOTE VIDEO OR USE LOCAL FILE
+        // -------------------------------------------------
+
+        if (isRemoteUrl(input)) {
+
+            auto timestamp =
+                std::chrono::steady_clock::now()
+                    .time_since_epoch()
+                    .count();
+
+            downloadedInput =
+                (
+                    std::filesystem::path(outputDir) /
+                    (
+                        "reel_" +
+                        std::to_string(reelId) +
+                        "_source_" +
+                        std::to_string(timestamp) +
+                        ".mp4"
+                    )
+                ).string();
+
+            bool downloaded = downloadFile(
+                input,
+                downloadedInput
+            );
+
+            if (!downloaded) {
+
+                json result = {
+                    {"success", false},
+                    {"type", "thumbnail_batch"},
+                    {"reelId", reelId},
+                    {"error", "remote video download failed"}
+                };
+
+                return result.dump();
+            }
+
+            input = downloadedInput;
+        }
+
+        if (!fileExists(input)) {
+
+            if (!downloadedInput.empty()) {
+                std::filesystem::remove(
+                    downloadedInput,
+                    ec
+                );
+            }
+
+            return R"({"success":false,"error":"input file not found"})";
         }
 
         // -------------------------------------------------
@@ -279,14 +588,17 @@ std::string JobProcessor::handleThumbnailBatch(
                 << ".jpg";
 
             std::string output =
-                (std::filesystem::path(outputDir) /
-                 filename.str()).string();
+                (
+                    std::filesystem::path(outputDir) /
+                    filename.str()
+                ).string();
 
             std::ostringstream timestamp;
 
-            timestamp << std::fixed
-                      << std::setprecision(2)
-                      << timestamps[i];
+            timestamp
+                << std::fixed
+                << std::setprecision(2)
+                << timestamps[i];
 
             std::string cmd =
                 "ffmpeg -y -ss " +
@@ -297,8 +609,9 @@ std::string JobProcessor::handleThumbnailBatch(
                 shellEscape(output) +
                 " -loglevel error";
 
-            bool ok = executeFFmpeg(cmd) &&
-                      fileExists(output);
+            bool ok =
+                executeFFmpeg(cmd) &&
+                fileExists(output);
 
             if (ok) {
 
@@ -317,6 +630,18 @@ std::string JobProcessor::handleThumbnailBatch(
                 });
 
             }
+        }
+
+        // -------------------------------------------------
+        // CLEANUP DOWNLOADED SOURCE
+        // -------------------------------------------------
+
+        if (!downloadedInput.empty()) {
+
+            std::filesystem::remove(
+                downloadedInput,
+                ec
+            );
         }
 
         // -------------------------------------------------
@@ -346,6 +671,15 @@ std::string JobProcessor::handleThumbnailBatch(
 
     } catch (const std::exception& e) {
 
+        std::error_code ec;
+
+        if (!downloadedInput.empty()) {
+            std::filesystem::remove(
+                downloadedInput,
+                ec
+            );
+        }
+
         json response = {
             {"success", false},
             {"error", e.what()},
@@ -363,19 +697,55 @@ std::string JobProcessor::handleThumbnailBatch(
 std::string JobProcessor::handleTranscode(
     const std::string& jobJson
 ) {
+    std::string downloadedInput;
 
     try {
-
         auto job = json::parse(jobJson);
 
         std::string input = job.value("inputPath", "");
         std::string output = job.value("outputPath", "");
 
         if (input.empty() || output.empty()) {
-
             return R"({"success":false,"error":"missing paths"})";
         }
 
+        std::error_code ec;
+
+        // Download remote video.
+        if (isRemoteUrl(input)) {
+            auto timestamp =
+                std::chrono::steady_clock::now()
+                    .time_since_epoch()
+                    .count();
+
+            downloadedInput =
+                output + ".source_" +
+                std::to_string(timestamp) + ".mp4";
+
+            if (!downloadFile(input, downloadedInput)) {
+                return R"({"success":false,"error":"remote video download failed"})";
+            }
+
+            input = downloadedInput;
+        }
+
+        // Create output directory.
+        std::filesystem::path outputPath(output);
+        auto parent = outputPath.parent_path();
+
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+
+            if (ec) {
+                if (!downloadedInput.empty()) {
+                    std::filesystem::remove(downloadedInput, ec);
+                }
+
+                return R"({"success":false,"error":"failed to create output directory"})";
+            }
+        }
+
+        // Transcode using FFmpeg.
         std::string cmd =
             "ffmpeg -y -i " +
             shellEscape(input) +
@@ -384,7 +754,14 @@ std::string JobProcessor::handleTranscode(
             shellEscape(output) +
             " -loglevel error";
 
-        bool ok = executeFFmpeg(cmd) && fileExists(output);
+        bool ok =
+            executeFFmpeg(cmd) &&
+            fileExists(output);
+
+        // Cleanup downloaded source.
+        if (!downloadedInput.empty()) {
+            std::filesystem::remove(downloadedInput, ec);
+        }
 
         json result = {
             {"success", ok},
@@ -399,6 +776,11 @@ std::string JobProcessor::handleTranscode(
         return result.dump();
 
     } catch (const std::exception& e) {
+        std::error_code ec;
+
+        if (!downloadedInput.empty()) {
+            std::filesystem::remove(downloadedInput, ec);
+        }
 
         json result = {
             {"success", false},
@@ -439,7 +821,6 @@ std::string JobProcessor::handleScoring(
             {"reelId", reelId},
 
             {"score", score}
-
         };
 
         return result.dump();
