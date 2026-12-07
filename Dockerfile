@@ -14,6 +14,7 @@ RUN apt-get update \
         pkg-config \
         libhiredis-dev \
         libssl-dev \
+        libcurl4-openssl-dev \
         nlohmann-json3-dev \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -21,6 +22,7 @@ RUN apt-get update \
 WORKDIR /src
 
 COPY . .
+RUN rm -rf build
 
 # Configure
 RUN cmake -S . -B build \
@@ -49,6 +51,7 @@ RUN apt-get update \
         ffmpeg \
         libhiredis1.1.0 \
         libssl3 \
+        libcurl4 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
