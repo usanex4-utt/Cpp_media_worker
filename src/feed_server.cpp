@@ -3,8 +3,6 @@
 #include "redis_client.hpp"
 #include "logger.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -12,9 +10,7 @@
 #include <cstring>
 #include <string>
 #include <sstream>
-#include <thread>
 #include <functional>
-#include <algorithm>
 
 namespace {
 
@@ -25,35 +21,25 @@ struct Req {
     bool valid = false;
 };
 
-// -----------------------------
-// HTTP Request Parser
-// -----------------------------
 Req parseReq(const char* raw, int len) {
     Req r;
 
-    if (!raw || len <= 0) {
-        return r;
-    }
+    if (!raw || len <= 0) return r;
 
     std::istringstream ss(std::string(raw, len));
     std::string line;
 
-    if (!std::getline(ss, line)) {
-        return r;
-    }
+    if (!std::getline(ss, line)) return r;
 
-    // Remove CR if present.
-    if (!line.empty() && line.back() == '\r') {
+    if (!line.empty() && line.back() == '\r')
         line.pop_back();
-    }
 
     std::istringstream ls(line);
     std::string version;
     std::string target;
 
-    if (!(ls >> r.method >> target >> version)) {
+    if (!(ls >> r.method >> target >> version))
         return r;
-    }
 
     auto q = target.find('?');
 
@@ -68,9 +54,6 @@ Req parseReq(const char* raw, int len) {
     return r;
 }
 
-// -----------------------------
-// Send All Bytes
-// -----------------------------
 bool sendAll(int fd, const std::string& data) {
     size_t sent = 0;
 
@@ -83,16 +66,11 @@ bool sendAll(int fd, const std::string& data) {
         );
 
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-
+            if (errno == EINTR) continue;
             return false;
         }
 
-        if (n == 0) {
-            return false;
-        }
+        if (n == 0) return false;
 
         sent += static_cast<size_t>(n);
     }
@@ -100,33 +78,15 @@ bool sendAll(int fd, const std::string& data) {
     return true;
 }
 
-// -----------------------------
-// HTTP JSON Response
-// -----------------------------
 void sendJson(int fd, int status, const std::string& body) {
-
     std::string reason;
 
     switch (status) {
-        case 200:
-            reason = "OK";
-            break;
-
-        case 400:
-            reason = "Bad Request";
-            break;
-
-        case 404:
-            reason = "Not Found";
-            break;
-
-        case 500:
-            reason = "Internal Server Error";
-            break;
-
-        default:
-            reason = "Error";
-            break;
+        case 200: reason = "OK"; break;
+        case 400: reason = "Bad Request"; break;
+        case 404: reason = "Not Found"; break;
+        case 500: reason = "Internal Server Error"; break;
+        default: reason = "Error"; break;
     }
 
     std::string hdr =
@@ -136,35 +96,27 @@ void sendJson(int fd, int status, const std::string& body) {
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        "Connection: close\r\n"
-        "\r\n";
+        "Connection: close\r\n\r\n";
 
     sendAll(fd, hdr);
     sendAll(fd, body);
 }
 
-// -----------------------------
-// Redis Cache Lookup
-// -----------------------------
 bool serveRedisCache(
     int fd,
     const std::string& redisUrl,
     const std::string& key
 ) {
     try {
-
         RedisClient redis(redisUrl);
-
         std::string body = redis.get(key);
 
         if (body.empty()) {
-
             sendJson(
                 fd,
                 404,
                 R"({"error":"cache_miss","fallback":"fastapi"})"
             );
-
             return false;
         }
 
@@ -172,7 +124,6 @@ bool serveRedisCache(
         return true;
 
     } catch (const std::exception& e) {
-
         Logger::error(
             "Redis cache lookup failed for %s: %s",
             key.c_str(),
@@ -189,11 +140,7 @@ bool serveRedisCache(
     }
 }
 
-// -----------------------------
-// Moments Surface Handler
-// -----------------------------
 bool isMomentsSurface(const std::string& surface) {
-
     return
         surface == "moments_storyrow" ||
         surface == "moments_feed" ||
@@ -201,76 +148,22 @@ bool isMomentsSurface(const std::string& surface) {
         surface == "moments_archive";
 }
 
-void handleMomentsCache(
-    int fd,
+} // namespace
+
+bool handleFeedRequest(
+    int client,
     const std::string& redisUrl,
-    const std::string& surface,
-    const std::string& ident
+    const char* request,
+    int requestLength
 ) {
+    Req req = parseReq(request, requestLength);
 
-    // moments_storyrow -> storyrow
-    // moments_feed     -> feed
-    // moments_mine     -> mine
-    // moments_archive  -> archive
-
-    std::string sub = surface.substr(8);
-
-    std::string key =
-        "usanex:cache:moments:" + sub + ":" + ident;
-
-    Logger::info(
-        "Moments cache lookup: %s",
-        key.c_str()
-    );
-
-    serveRedisCache(fd, redisUrl, key);
-}
-
-// -----------------------------
-// Client Handler
-// -----------------------------
-void handleClient(
-    int fd,
-    const std::string& redisUrl
-) {
-
-    char buf[8192] = {};
-
-    ssize_t n = recv(
-        fd,
-        buf,
-        sizeof(buf) - 1,
-        0
-    );
-
-    if (n <= 0) {
-        ::close(fd);
-        return;
-    }
-
-    Req req = parseReq(
-        buf,
-        static_cast<int>(n)
-    );
-
-    // -----------------------------
-    // Validate Request
-    // -----------------------------
     if (!req.valid) {
-
-        sendJson(
-            fd,
-            400,
-            R"({"error":"bad request"})"
-        );
-
-        ::close(fd);
-        return;
+        sendJson(client, 400, R"({"error":"bad request"})");
+        return true;
     }
 
-    // CORS preflight
     if (req.method == "OPTIONS") {
-
         std::string response =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
@@ -279,244 +172,66 @@ void handleClient(
             "Content-Length: 0\r\n"
             "Connection: close\r\n\r\n";
 
-        sendAll(fd, response);
-
-        ::close(fd);
-        return;
+        sendAll(client, response);
+        return true;
     }
 
     if (req.method != "GET") {
-
-        sendJson(
-            fd,
-            400,
-            R"({"error":"method not allowed"})"
-        );
-
-        ::close(fd);
-        return;
+        sendJson(client, 400, R"({"error":"method not allowed"})");
+        return true;
     }
 
-    // -----------------------------
-    // Health Check
-    // -----------------------------
     if (req.path == "/health") {
-
         sendJson(
-            fd,
+            client,
             200,
             R"({"status":"ok","service":"cpp-feed"})"
         );
-
-        ::close(fd);
-        return;
+        return true;
     }
 
-    // -----------------------------
-    // Validate Feed Path
-    // -----------------------------
     if (req.path.rfind("/feed/", 0) != 0) {
-
-        sendJson(
-            fd,
-            404,
-            R"({"error":"not found"})"
-        );
-
-        ::close(fd);
-        return;
+        sendJson(client, 404, R"({"error":"not found"})");
+        return true;
     }
-
-    // Expected:
-    // /feed/{surface}/{ident}
 
     std::string rest = req.path.substr(6);
-
     auto slash = rest.find('/');
 
     if (slash == std::string::npos) {
-
-        sendJson(
-            fd,
-            400,
-            R"({"error":"missing ident"})"
-        );
-
-        ::close(fd);
-        return;
+        sendJson(client, 400, R"({"error":"missing ident"})");
+        return true;
     }
 
-    std::string surface =
-        rest.substr(0, slash);
-
-    std::string ident =
-        rest.substr(slash + 1);
+    std::string surface = rest.substr(0, slash);
+    std::string ident = rest.substr(slash + 1);
 
     if (surface.empty() || ident.empty()) {
-
         sendJson(
-            fd,
+            client,
             400,
             R"({"error":"invalid surface or ident"})"
         );
-
-        ::close(fd);
-        return;
+        return true;
     }
 
-    // -----------------------------
-    // Search Cache
-    // -----------------------------
     if (surface == "search" && !req.query.empty()) {
-
         ident = std::to_string(
             std::hash<std::string>{}(req.query)
         );
     }
 
-    // -----------------------------
-    // MOMENTS CACHE INTEGRATION
-    // -----------------------------
+    std::string key;
+
     if (isMomentsSurface(surface)) {
-
-        handleMomentsCache(
-            fd,
-            redisUrl,
-            surface,
-            ident
-        );
-
-        ::close(fd);
-        return;
+        std::string sub = surface.substr(8);
+        key = "usanex:cache:moments:" + sub + ":" + ident;
+    } else {
+        key = "usanex:feed:" + surface + ":" + ident;
     }
 
-    // -----------------------------
-    // NORMAL FEED CACHE
-    // -----------------------------
-    std::string key =
-        "usanex:feed:" + surface + ":" + ident;
+    Logger::info("Feed cache lookup: %s", key.c_str());
 
-    Logger::info(
-        "Feed cache lookup: %s",
-        key.c_str()
-    );
-
-    serveRedisCache(
-        fd,
-        redisUrl,
-        key
-    );
-
-    ::close(fd);
-}
-
-// -----------------------------
-// Server
-// -----------------------------
-
-} // namespace
-
-int startFeedServer(
-    int port,
-    const std::string& redisUrl
-) {
-
-    int server = socket(
-        AF_INET,
-        SOCK_STREAM,
-        0
-    );
-
-    if (server < 0) {
-
-        Logger::error(
-            "feed socket() failed: %s",
-            std::strerror(errno)
-        );
-
-        return -1;
-    }
-
-    int reuse = 1;
-
-    setsockopt(
-        server,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &reuse,
-        sizeof(reuse)
-    );
-
-    sockaddr_in addr{};
-
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(
-        static_cast<unsigned short>(port)
-    );
-
-    if (bind(
-        server,
-        reinterpret_cast<sockaddr*>(&addr),
-        sizeof(addr)
-    ) < 0) {
-
-        Logger::error(
-            "feed bind :%d failed: %s",
-            port,
-            std::strerror(errno)
-        );
-
-        ::close(server);
-        return -1;
-    }
-
-    if (listen(server, 128) < 0) {
-
-        Logger::error(
-            "feed listen failed: %s",
-            std::strerror(errno)
-        );
-
-        ::close(server);
-        return -1;
-    }
-
-    Logger::info(
-        "C++ feed server listening on :%d",
-        port
-    );
-
-    while (true) {
-
-        int client = accept(
-            server,
-            nullptr,
-            nullptr
-        );
-
-        if (client < 0) {
-
-            if (errno == EINTR) {
-                continue;
-            }
-
-            Logger::error(
-                "feed accept: %s",
-                std::strerror(errno)
-            );
-
-            continue;
-        }
-
-        std::thread(
-            handleClient,
-            client,
-            std::cref(redisUrl)
-        ).detach();
-    }
-
-    ::close(server);
-
-    return 0;
+    serveRedisCache(client, redisUrl, key);
+    return true;
 }

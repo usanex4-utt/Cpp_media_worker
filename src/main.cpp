@@ -1,3 +1,4 @@
+
 #include "feed_server.hpp"
 #include "redis_client.hpp"
 #include "job_processor.hpp"
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <cstdio>
 
+// Escape JSON error messages safely.
 static std::string jsonEscape(const std::string& input) {
     std::string output;
 
@@ -24,9 +26,10 @@ static std::string jsonEscape(const std::string& input) {
         switch (c) {
             case '"':  output += "\\\""; break;
             case '\\': output += "\\\\"; break;
-            case '\n': output += "\\n";  break;
-            case '\r': output += "\\r";  break;
-            case '\t': output += "\\t";  break;
+            case '\n': output += "\\n"; break;
+            case '\r': output += "\\r"; break;
+            case '\t': output += "\\t"; break;
+
             default:
                 if (c < 0x20) {
                     char buffer[7];
@@ -41,7 +44,7 @@ static std::string jsonEscape(const std::string& input) {
     return output;
 }
 
-// Redis queue processing runs independently from the HTTP server.
+// Redis media job worker.
 static void workerLoop(const std::string& url) {
     const std::string queue = "usanex:jobs:media";
     const std::string results = "usanex:jobs:media:results";
@@ -78,8 +81,8 @@ static void workerLoop(const std::string& url) {
                     resultJson = processor.process(jobJson);
                 } catch (const std::exception& e) {
                     resultJson =
-                        std::string("{\"success\":false,\"error\":\"")
-                        + jsonEscape(e.what()) + "\"}";
+                        std::string("{\"success\":false,\"error\":\"") +
+                        jsonEscape(e.what()) + "\"}";
                 }
 
                 try {
@@ -90,6 +93,7 @@ static void workerLoop(const std::string& url) {
 
                 Logger::info("Result: %.200s", resultJson.c_str());
             }
+
         } catch (const std::exception& e) {
             Logger::error("Redis worker error: %s", e.what());
             Logger::warn("Retrying Redis connection in 5 seconds...");
@@ -98,7 +102,7 @@ static void workerLoop(const std::string& url) {
     }
 }
 
-// Minimal HTTP response for Render health checks.
+// Render health response.
 static void sendHealthResponse(int client) {
     const char* body =
         "{\"status\":\"ok\",\"service\":\"usanex-media-worker\"}";
@@ -108,16 +112,34 @@ static void sendHealthResponse(int client) {
         "Content-Type: application/json\r\n"
         "Content-Length: " + std::to_string(std::strlen(body)) + "\r\n"
         "Connection: close\r\n"
-        "\r\n" + body;
+        "\r\n" + std::string(body);
 
     send(client, response.c_str(), response.size(), 0);
 }
 
+// Send 404 response.
+static void sendNotFoundResponse(int client) {
+    const char* body = "{\"error\":\"Not found\"}";
+
+    std::string response =
+        "HTTP/1.1 404 Not Found\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(std::strlen(body)) + "\r\n"
+        "Connection: close\r\n"
+        "\r\n" + std::string(body);
+
+    send(client, response.c_str(), response.size(), 0);
+}
+
+// Single public HTTP server for health and feed APIs.
 static int startHttpServer(int port) {
     int server = socket(AF_INET, SOCK_STREAM, 0);
 
     if (server < 0) {
-        Logger::error("Could not create HTTP socket: %s", std::strerror(errno));
+        Logger::error(
+            "Could not create HTTP socket: %s",
+            std::strerror(errno)
+        );
         return -1;
     }
 
@@ -129,10 +151,18 @@ static int startHttpServer(int port) {
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(static_cast<unsigned short>(port));
 
-    if (bind(server, reinterpret_cast<sockaddr*>(&address),
-             sizeof(address)) < 0) {
-        Logger::error("HTTP bind failed on port %d: %s",
-                      port, std::strerror(errno));
+    if (bind(
+            server,
+            reinterpret_cast<sockaddr*>(&address),
+            sizeof(address)
+        ) < 0) {
+
+        Logger::error(
+            "HTTP bind failed on port %d: %s",
+            port,
+            std::strerror(errno)
+        );
+
         close(server);
         return -1;
     }
@@ -143,33 +173,66 @@ static int startHttpServer(int port) {
         return -1;
     }
 
-    Logger::info("HTTP health server listening on port %d", port);
+    Logger::info("HTTP server listening on port %d", port);
 
     while (true) {
         int client = accept(server, nullptr, nullptr);
 
         if (client < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                continue;
+            }
 
-            Logger::error("HTTP accept failed: %s", std::strerror(errno));
+            Logger::error(
+                "HTTP accept failed: %s",
+                std::strerror(errno)
+            );
             continue;
         }
 
-        char request[2048]{};
-        recv(client, request, sizeof(request) - 1, 0);
+        char request[8192]{};
 
-        if (std::strncmp(request, "GET /health ", 12) == 0 ||
-            std::strncmp(request, "GET / ", 6) == 0) {
+        ssize_t received = recv(
+            client,
+            request,
+            sizeof(request) - 1,
+            0
+        );
+
+        if (received <= 0) {
+            close(client);
+            continue;
+        }
+
+        request[received] = '\0';
+
+        bool isHealthRequest =
+            std::strncmp(request, "GET /health ", 12) == 0 ||
+            std::strncmp(request, "GET / ", 6) == 0;
+
+        bool isFeedRequest =
+            std::strncmp(request, "GET /feed/", 10) == 0 ||
+            std::strncmp(request, "OPTIONS /feed/", 14) == 0;
+
+        if (isHealthRequest) {
             sendHealthResponse(client);
-        } else {
-            const char* body = "{\"error\":\"Not found\"}";
-            std::string response =
-                "HTTP/1.1 404 Not Found\r\n"
-                "Content-Type: application/json\r\n"
-                "Content-Length: " + std::to_string(std::strlen(body)) + "\r\n"
-                "Connection: close\r\n\r\n" + body;
 
-            send(client, response.c_str(), response.size(), 0);
+        } else if (isFeedRequest) {
+            const char* redisUrl = std::getenv("REDIS_URL");
+
+            if (!redisUrl || std::strlen(redisUrl) == 0) {
+                sendNotFoundResponse(client);
+            } else {
+                handleFeedRequest(
+                    client,
+                    std::string(redisUrl),
+                    request,
+                    static_cast<int>(received)
+                );
+            }
+
+        } else {
+            sendNotFoundResponse(client);
         }
 
         close(client);
@@ -194,8 +257,12 @@ int main() {
         char* end = nullptr;
         long parsedPort = std::strtol(portEnv, &end, 10);
 
-        if (end == portEnv || *end != '\0' ||
-            parsedPort < 1 || parsedPort > 65535) {
+        if (
+            end == portEnv ||
+            *end != '\0' ||
+            parsedPort < 1 ||
+            parsedPort > 65535
+        ) {
             Logger::error("Invalid PORT environment variable: %s", portEnv);
             return 1;
         }
@@ -209,21 +276,11 @@ int main() {
 
     const std::string redisUrlCopy(redisUrl);
 
+    // Background Redis job worker.
     std::thread worker(workerLoop, redisUrlCopy);
     worker.detach();
 
-    int feedPort = 9000;
-if (const char* fp = std::getenv("FEED_PORT")) {
-    feedPort = std::atoi(fp);
-}
-
-std::thread feedThread(
-    startFeedServer,
-    feedPort,
-    redisUrlCopy
-);
-feedThread.detach();
-    // Main thread stays available for Render HTTP health checks.
+    // Main thread serves both health and feed endpoints.
     if (startHttpServer(port) < 0) {
         Logger::error("HTTP server failed to start");
         return 1;
