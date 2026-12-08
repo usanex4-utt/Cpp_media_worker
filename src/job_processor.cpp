@@ -1,4 +1,3 @@
-
 #include "job_processor.hpp"
 #include "logger.hpp"
 
@@ -18,6 +17,14 @@
 #include <cerrno>
 #include <chrono>
 #include <sys/wait.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+
+#include <cstdlib>
+#include <cstdint>
+#include <algorithm>
+#include <cctype>
 
 using nlohmann::json;
 
@@ -126,6 +133,28 @@ size_t curlWriteCallback(
     return file->good() ? bytes : 0;
 }
 
+
+
+
+// =========================================================
+// CURL STRING RESPONSE CALLBACK
+// =========================================================
+
+size_t curlStringWriteCallback(
+    char* data,
+    size_t size,
+    size_t nmemb,
+    void* userdata
+) {
+    auto* response = static_cast<std::string*>(userdata);
+
+    size_t bytes = size * nmemb;
+
+    response->append(data, bytes);
+
+    return bytes;
+}
+
 // =========================================================
 // CURL INITIALIZATION
 // =========================================================
@@ -142,13 +171,392 @@ bool initializeCurl() {
 // CHECK REMOTE URL
 // =========================================================
 
+
+} // namespace
+
 bool isRemoteUrl(const std::string& value) {
 
     return value.rfind("https://", 0) == 0 ||
            value.rfind("http://", 0) == 0;
 }
 
-} // namespace
+// =========================================================
+// UPLOADTHING CONFIGURATION
+// =========================================================
+
+bool getUploadThingConfig(
+    std::string& appId,
+    std::string& apiKey,
+    std::string& region
+) {
+    const char* token = std::getenv("UPLOADTHING_TOKEN");
+
+    if (!token || !*token) {
+        return false;
+    }
+
+    std::string encoded(token);
+    std::string cleaned;
+
+    for (unsigned char c : encoded) {
+        if (!std::isspace(c)) {
+            cleaned.push_back(static_cast<char>(c));
+        }
+    }
+
+    if (cleaned.empty()) {
+        return false;
+    }
+
+    std::vector<unsigned char> decoded(
+        (cleaned.size() * 3) / 4 + 4
+    );
+
+    int decodedLength = EVP_DecodeBlock(
+        decoded.data(),
+        reinterpret_cast<const unsigned char*>(cleaned.data()),
+        static_cast<int>(cleaned.size())
+    );
+
+    if (decodedLength < 0) {
+        return false;
+    }
+
+    while (!cleaned.empty() && cleaned.back() == '=') {
+        --decodedLength;
+        cleaned.pop_back();
+    }
+
+    if (decodedLength <= 0) {
+        return false;
+    }
+
+    try {
+        json config = json::parse(
+            decoded.begin(),
+            decoded.begin() + decodedLength
+        );
+
+        appId = config.value("appId", "");
+        apiKey = config.value("apiKey", "");
+        region = config.value("region", "");
+
+        return !appId.empty() &&
+               !apiKey.empty() &&
+               !region.empty();
+
+    } catch (...) {
+        return false;
+    }
+}
+
+
+bool JobProcessor::uploadToUploadThing(
+    const std::string& filePath,
+    const std::string& mimeType,
+    json& uploadResult
+) {
+    if (!initializeCurl() || !fileExists(filePath)) {
+        return false;
+    }
+
+    std::string appId;
+    std::string apiKey;
+    std::string region;
+
+    if (!getUploadThingConfig(appId, apiKey, region)) {
+        Logger::error("UploadThing configuration is missing or invalid");
+        return false;
+    }
+
+    const std::string fileName =
+        std::filesystem::path(filePath).filename().string();
+
+    std::error_code ec;
+    const auto fileSize =
+        std::filesystem::file_size(filePath, ec);
+
+    if (ec || fileSize == 0) {
+        return false;
+    }
+
+    // -----------------------------------------
+    // 1. Request signed upload URL
+    // -----------------------------------------
+
+    CURL* curl = curl_easy_init();
+
+    if (!curl) {
+        return false;
+    }
+
+    json prepareBody = {
+        {"fileName", fileName},
+        {"fileSize", fileSize},
+        {"fileType", mimeType}
+    };
+
+    const std::string preparePayload =
+        prepareBody.dump();
+
+    std::string prepareResponse;
+
+    struct curl_slist* prepareHeaders = nullptr;
+
+    prepareHeaders = curl_slist_append(
+        prepareHeaders,
+        "Content-Type: application/json"
+    );
+
+    const std::string authHeader =
+        "x-uploadthing-api-key: " + apiKey;
+
+    prepareHeaders = curl_slist_append(
+        prepareHeaders,
+        authHeader.c_str()
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_URL,
+        "https://api.uploadthing.com/v7/prepareUpload"
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_HTTPHEADER,
+        prepareHeaders
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_POST,
+        1L
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_POSTFIELDS,
+        preparePayload.c_str()
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_POSTFIELDSIZE,
+        static_cast<long>(preparePayload.size())
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEFUNCTION,
+        curlStringWriteCallback
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEDATA,
+        &prepareResponse
+    );
+
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    CURLcode prepareCode = curl_easy_perform(curl);
+
+    long prepareStatus = 0;
+
+    curl_easy_getinfo(
+        curl,
+        CURLINFO_RESPONSE_CODE,
+        &prepareStatus
+    );
+
+    curl_slist_free_all(prepareHeaders);
+    curl_easy_cleanup(curl);
+
+    if (prepareCode != CURLE_OK ||
+        prepareStatus < 200 ||
+        prepareStatus >= 300) {
+        Logger::error("UploadThing prepareUpload request failed");
+        return false;
+    }
+
+    json prepared;
+
+    try {
+        prepared = json::parse(prepareResponse);
+    } catch (...) {
+        Logger::error("UploadThing returned invalid prepare response");
+        return false;
+    }
+
+    const std::string uploadUrl =
+        prepared.value("url", "");
+
+    const std::string fileKey =
+        prepared.value("key", "");
+
+    if (uploadUrl.empty() || fileKey.empty()) {
+        Logger::error("UploadThing prepare response missing URL or key");
+        return false;
+    }
+
+    // -----------------------------------------
+    // 2. Upload file using multipart PUT
+    // -----------------------------------------
+
+    curl = curl_easy_init();
+
+    if (!curl) {
+        return false;
+    }
+
+    std::string uploadResponse;
+
+    curl_mime* mime = curl_mime_init(curl);
+
+    if (!mime) {
+        curl_easy_cleanup(curl);
+        return false;
+    }
+
+    curl_mimepart* part = curl_mime_addpart(mime);
+
+    curl_mime_name(part, "file");
+    curl_mime_filedata(part, filePath.c_str());
+    curl_mime_filename(part, fileName.c_str());
+    curl_mime_type(part, mimeType.c_str());
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_URL,
+        uploadUrl.c_str()
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_CUSTOMREQUEST,
+        "PUT"
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_MIMEPOST,
+        mime
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEFUNCTION,
+        curlStringWriteCallback
+    );
+
+    curl_easy_setopt(
+        curl,
+        CURLOPT_WRITEDATA,
+        &uploadResponse
+    );
+
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 900L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+
+    CURLcode uploadCode = curl_easy_perform(curl);
+
+    long uploadStatus = 0;
+
+    curl_easy_getinfo(
+        curl,
+        CURLINFO_RESPONSE_CODE,
+        &uploadStatus
+    );
+
+    curl_mime_free(mime);
+    curl_easy_cleanup(curl);
+
+    if (uploadCode != CURLE_OK ||
+        uploadStatus < 200 ||
+        uploadStatus >= 300) {
+        Logger::error("UploadThing file upload failed");
+        return false;
+    }
+
+    // -----------------------------------------
+    // 3. Build public file URL
+    // -----------------------------------------
+
+    std::string publicUrl =
+        "https://" + appId + ".ufs.sh/f/" + fileKey;
+
+    try {
+        json uploaded = json::parse(uploadResponse);
+
+        if (uploaded.is_object()) {
+            if (uploaded.contains("ufsUrl") &&
+                uploaded["ufsUrl"].is_string()) {
+                publicUrl = uploaded["ufsUrl"].get<std::string>();
+            } else if (uploaded.contains("url") &&
+                       uploaded["url"].is_string()) {
+                publicUrl = uploaded["url"].get<std::string>();
+            }
+        }
+    } catch (...) {
+        // Successful HTTP upload; use the known file key URL.
+    }
+
+    uploadResult = {
+        {"success", true},
+        {"url", publicUrl},
+        {"fileKey", fileKey},
+        {"fileName", fileName},
+        {"fileSize", fileSize},
+        {"mimeType", mimeType}
+    };
+
+    return true;
+}
+
+
+// =========================================================
+// HMAC SHA256 HEX
+// =========================================================
+
+std::string hmacSha256Hex(
+    const std::string& message,
+    const std::string& secret
+) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int digestLength = 0;
+
+    unsigned char* result = HMAC(
+        EVP_sha256(),
+        secret.data(),
+        static_cast<int>(secret.size()),
+        reinterpret_cast<const unsigned char*>(message.data()),
+        message.size(),
+        digest,
+        &digestLength
+    );
+
+    if (!result || digestLength == 0) {
+        return "";
+    }
+
+    std::ostringstream output;
+
+    output << std::hex
+           << std::setfill('0');
+
+    for (unsigned int i = 0; i < digestLength; ++i) {
+        output << std::setw(2)
+               << static_cast<unsigned int>(digest[i]);
+    }
+
+    return output.str();
+}
 
 // =========================================================
 // MAIN JOB PROCESSOR
@@ -613,23 +1021,47 @@ std::string JobProcessor::handleThumbnailBatch(
                 executeFFmpeg(cmd) &&
                 fileExists(output);
 
-            if (ok) {
+if (ok) {
 
-                results.push_back({
-                    {"index", i},
-                    {"timestamp", timestamps[i]},
-                    {"path", output}
-                });
+    json uploadResult;
 
-            } else {
+    bool uploaded = uploadToUploadThing(
+        output,
+        "image/jpeg",
+        uploadResult
+    );
 
-                failures.push_back({
-                    {"index", i},
-                    {"timestamp", timestamps[i]},
-                    {"error", "thumbnail generation failed"}
-                });
+    if (uploaded) {
 
-            }
+        results.push_back({
+            {"index", i},
+            {"timestamp", timestamps[i]},
+            {"path", output},
+            {"url", uploadResult.value("url", "")},
+            {"fileKey", uploadResult.value("fileKey", "")}
+        });
+
+    } else {
+
+        failures.push_back({
+            {"index", i},
+            {"timestamp", timestamps[i]},
+            {"error", "thumbnail upload failed"},
+            {"uploadError", uploadResult.value("error", "unknown error")}
+        });
+
+    }
+
+} else {
+
+    failures.push_back({
+        {"index", i},
+        {"timestamp", timestamps[i]},
+        {"error", "thumbnail generation failed"}
+    });
+
+}
+
         }
 
         // -------------------------------------------------
@@ -747,14 +1179,13 @@ std::string JobProcessor::handleTranscode(
 
         // Transcode using FFmpeg.
         std::string cmd =
-            "ffmpeg -y -i " +
-            shellEscape(input) +
-            " -c:v libx264 -preset fast -crf 23 "
-            "-c:a aac " +
-            shellEscape(output) +
-            " -loglevel error";
+           "ffmpeg -hide_banner -loglevel error -y -i " +
+shellEscape(input) +
+" -c:v libx264 -preset fast -crf 23 "
+"-c:a aac " +
+shellEscape(output);
 
-        bool ok =
+        bool transcoded =
             executeFFmpeg(cmd) &&
             fileExists(output);
 
@@ -764,13 +1195,37 @@ std::string JobProcessor::handleTranscode(
         }
 
         json result = {
-            {"success", ok},
+            {"success", false},
             {"outputPath", output},
             {"type", "transcode"}
         };
 
-        if (!ok) {
+        if (!transcoded) {
+
             result["error"] = "video transcoding failed";
+
+        } else {
+
+            json uploadResult;
+
+            bool uploaded = uploadToUploadThing(
+                output,
+                "video/mp4",
+                uploadResult
+            );
+
+            if (uploaded) {
+
+                result["success"] = true;
+                result["url"] = uploadResult.value("url", "");
+                result["fileKey"] = uploadResult.value("fileKey", "");
+
+            } else {
+
+                result["error"] = "video upload failed";
+                result["uploadError"] =
+                    uploadResult.value("error", "unknown error");
+            }
         }
 
         return result.dump();

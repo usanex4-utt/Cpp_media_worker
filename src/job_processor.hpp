@@ -1,7 +1,9 @@
+
 #pragma once
 
 #include <string>
 #include "redis_client.hpp"
+#include <nlohmann/json.hpp>
 
 class JobProcessor {
 public:
@@ -24,4 +26,10 @@ private:
         const std::string& outputPath
     );
 
+    // Upload a processed file to UploadThing.
+    bool uploadToUploadThing(
+        const std::string& filePath,
+        const std::string& mimeType,
+        nlohmann::json& uploadResult
+    );
 };
