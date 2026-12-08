@@ -834,21 +834,31 @@ bool JobProcessor::downloadFile(
 
     file.close();
 
-    curl_easy_cleanup(curl);
-
-    std::error_code ec;
-
     if (
         result != CURLE_OK ||
         statusCode < 200 ||
         statusCode >= 300 ||
         !writeOk
     ) {
+        Logger::error(
+            "Remote download failed. CURL=%d (%s), HTTP=%ld, writeOk=%d",
+            static_cast<int>(result),
+            curl_easy_strerror(result),
+            statusCode,
+            writeOk ? 1 : 0
+        );
 
+        curl_easy_cleanup(curl);
+
+        std::error_code ec;
         std::filesystem::remove(outputPath, ec);
 
         return false;
     }
+
+    curl_easy_cleanup(curl);
+
+    std::error_code ec;
 
     auto downloadedSize =
         std::filesystem::file_size(outputPath, ec);
