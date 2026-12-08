@@ -595,6 +595,10 @@ std::string JobProcessor::process(
         return handleTranscode(jobJson);
     }
 
+    if (type == "watermark_download") {
+        return handleWatermarkDownload(jobJson);
+    }
+
     if (type == "scoring") {
         return handleScoring(jobJson);
     }
@@ -1249,6 +1253,184 @@ std::string JobProcessor::handleTranscode(
         return result.dump();
     }
 }
+
+
+std::string JobProcessor::handleWatermarkDownload(
+    const std::string& jobJson
+) {
+    int reelId = 0;
+    int downloadId = 0;
+
+    std::string sourcePath;
+    std::string outputPath;
+    std::string watermarkPath;
+
+    auto cleanup = [&]() {
+        std::error_code ec;
+
+        if (!sourcePath.empty()) {
+            std::filesystem::remove(sourcePath, ec);
+        }
+
+        if (!watermarkPath.empty()) {
+            std::filesystem::remove(watermarkPath, ec);
+        }
+
+        if (!outputPath.empty()) {
+            std::filesystem::remove(outputPath, ec);
+        }
+    };
+
+    try {
+        auto job = json::parse(jobJson);
+
+        reelId = job.value("reelId", 0);
+        downloadId = job.value("downloadId", 0);
+
+        std::string input = job.value("inputPath", "");
+        outputPath = job.value("outputPath", "");
+        std::string username = job.value("username", "");
+
+        if (reelId <= 0 || downloadId <= 0 ||
+            input.empty() || outputPath.empty() ||
+            username.empty()) {
+            return json{
+                {"success", false},
+                {"type", "watermark_download"},
+                {"reelId", reelId},
+                {"downloadId", downloadId},
+                {"error", "invalid watermark download job"}
+            }.dump();
+        }
+
+        if (!isRemoteUrl(input)) {
+            return json{
+                {"success", false},
+                {"type", "watermark_download"},
+                {"reelId", reelId},
+                {"downloadId", downloadId},
+                {"error", "invalid source URL"}
+            }.dump();
+        }
+
+        std::filesystem::path output(outputPath);
+        std::error_code ec;
+
+        std::filesystem::create_directories(
+            output.parent_path(),
+            ec
+        );
+
+        if (ec) {
+            throw std::runtime_error(
+                "failed to create output directory"
+            );
+        }
+
+        sourcePath = outputPath + ".source.mp4";
+        watermarkPath = outputPath + ".watermark.txt";
+
+        if (!downloadFile(input, sourcePath)) {
+            throw std::runtime_error(
+                "source video download failed"
+            );
+        }
+
+        {
+            std::ofstream watermarkFile(
+                watermarkPath,
+                std::ios::binary | std::ios::trunc
+            );
+
+            if (!watermarkFile) {
+                throw std::runtime_error(
+                    "failed to create watermark text file"
+                );
+            }
+
+            watermarkFile << username;
+
+            if (!watermarkFile.good()) {
+                throw std::runtime_error(
+                    "failed to write watermark text"
+                );
+            }
+        }
+
+        std::string filter =
+            "drawtext=textfile=" + watermarkPath +
+            ":fontcolor=white"
+            ":fontsize=24"
+            ":box=1"
+            ":boxcolor=black@0.35"
+            ":boxborderw=8"
+            ":x=w-tw-24"
+            ":y=h-th-24";
+
+        std::string cmd =
+            "ffmpeg -hide_banner -loglevel error -y"
+            " -i " + shellEscape(sourcePath) +
+            " -vf " + shellEscape(filter) +
+            " -c:v libx264"
+            " -preset fast"
+            " -crf 23"
+            " -c:a aac"
+            " -movflags +faststart " +
+            shellEscape(outputPath);
+
+        bool processed =
+            executeFFmpeg(cmd) &&
+            fileExists(outputPath);
+
+        if (!processed) {
+            throw std::runtime_error(
+                "username watermark processing failed"
+            );
+        }
+
+        json uploadResult;
+
+        bool uploaded = uploadToUploadThing(
+            outputPath,
+            "video/mp4",
+            uploadResult
+        );
+
+        if (!uploaded) {
+            throw std::runtime_error(
+                uploadResult.value(
+                    "error",
+                    "watermarked video upload failed"
+                )
+            );
+        }
+
+        json result = {
+            {"success", true},
+            {"type", "watermark_download"},
+            {"reelId", reelId},
+            {"downloadId", downloadId},
+            {"url", uploadResult.value("url", "")},
+            {"fileKey", uploadResult.value("fileKey", "")}
+        };
+
+        cleanup();
+        return result.dump();
+
+    } catch (const std::exception& e) {
+        cleanup();
+
+        return json{
+            {"success", false},
+            {"type", "watermark_download"},
+            {"reelId", reelId},
+            {"downloadId", downloadId},
+            {"error", e.what()}
+        }.dump();
+    }
+}
+
+
 
 // =========================================================
 // REEL SCORING

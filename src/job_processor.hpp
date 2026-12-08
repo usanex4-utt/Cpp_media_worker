@@ -19,6 +19,7 @@ private:
     std::string handleThumbnail(const std::string& jobJson);
     std::string handleTranscode(const std::string& jobJson);
     std::string handleScoring(const std::string& jobJson);
+    std::string handleWatermarkDownload(const std::string& jobJson);
 
     // Download remote HTTP/HTTPS media to a local file.
     bool downloadFile(
