@@ -1131,19 +1131,34 @@ std::string JobProcessor::handleTranscode(
 ) {
     std::string downloadedInput;
 
+    int reelId = 0;
+
     try {
         auto job = json::parse(jobJson);
+
+        reelId = job.value("reelId", 0);
 
         std::string input = job.value("inputPath", "");
         std::string output = job.value("outputPath", "");
 
+        json result = {
+            {"success", false},
+            {"type", "transcode"},
+            {"reelId", reelId}
+        };
+
+        if (reelId <= 0) {
+            result["error"] = "invalid reelId";
+            return result.dump();
+        }
+
         if (input.empty() || output.empty()) {
-            return R"({"success":false,"error":"missing paths"})";
+            result["error"] = "missing paths";
+            return result.dump();
         }
 
         std::error_code ec;
 
-        // Download remote video.
         if (isRemoteUrl(input)) {
             auto timestamp =
                 std::chrono::steady_clock::now()
@@ -1155,13 +1170,13 @@ std::string JobProcessor::handleTranscode(
                 std::to_string(timestamp) + ".mp4";
 
             if (!downloadFile(input, downloadedInput)) {
-                return R"({"success":false,"error":"remote video download failed"})";
+                result["error"] = "remote video download failed";
+                return result.dump();
             }
 
             input = downloadedInput;
         }
 
-        // Create output directory.
         std::filesystem::path outputPath(output);
         auto parent = outputPath.parent_path();
 
@@ -1169,63 +1184,50 @@ std::string JobProcessor::handleTranscode(
             std::filesystem::create_directories(parent, ec);
 
             if (ec) {
-                if (!downloadedInput.empty()) {
-                    std::filesystem::remove(downloadedInput, ec);
-                }
-
-                return R"({"success":false,"error":"failed to create output directory"})";
+                result["error"] = "failed to create output directory";
+                return result.dump();
             }
         }
 
-        // Transcode using FFmpeg.
         std::string cmd =
-           "ffmpeg -hide_banner -loglevel error -y -i " +
-shellEscape(input) +
-" -c:v libx264 -preset fast -crf 23 "
-"-c:a aac " +
-shellEscape(output);
+            "ffmpeg -hide_banner -loglevel error -y -i " +
+            shellEscape(input) +
+            " -c:v libx264 -preset fast -crf 23 "
+            "-c:a aac " +
+            shellEscape(output);
 
         bool transcoded =
             executeFFmpeg(cmd) &&
             fileExists(output);
 
-        // Cleanup downloaded source.
         if (!downloadedInput.empty()) {
             std::filesystem::remove(downloadedInput, ec);
+            downloadedInput.clear();
         }
 
-        json result = {
-            {"success", false},
-            {"outputPath", output},
-            {"type", "transcode"}
-        };
+        result["outputPath"] = output;
 
         if (!transcoded) {
-
             result["error"] = "video transcoding failed";
+            return result.dump();
+        }
 
+        json uploadResult;
+
+        bool uploaded = uploadToUploadThing(
+            output,
+            "video/mp4",
+            uploadResult
+        );
+
+        if (uploaded) {
+            result["success"] = true;
+            result["url"] = uploadResult.value("url", "");
+            result["fileKey"] = uploadResult.value("fileKey", "");
         } else {
-
-            json uploadResult;
-
-            bool uploaded = uploadToUploadThing(
-                output,
-                "video/mp4",
-                uploadResult
-            );
-
-            if (uploaded) {
-
-                result["success"] = true;
-                result["url"] = uploadResult.value("url", "");
-                result["fileKey"] = uploadResult.value("fileKey", "");
-
-            } else {
-
-                result["error"] = "video upload failed";
-                result["uploadError"] =
-                    uploadResult.value("error", "unknown error");
-            }
+            result["error"] = "video upload failed";
+            result["uploadError"] =
+                uploadResult.value("error", "unknown error");
         }
 
         return result.dump();
@@ -1239,6 +1241,8 @@ shellEscape(output);
 
         json result = {
             {"success", false},
+            {"type", "transcode"},
+            {"reelId", reelId},
             {"error", e.what()}
         };
 
