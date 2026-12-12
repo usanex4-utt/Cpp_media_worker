@@ -982,12 +982,10 @@ std::string JobProcessor::handleThumbnailBatch(
         // THUMBNAIL TIMESTAMPS
         // -------------------------------------------------
 
+        // Generate exactly one thumbnail per Reel.
+        // Capture at 1 second; the existing result contract remains unchanged.
         const std::vector<double> timestamps = {
-            1.0,
-            3.0,
-            5.0,
-            8.0,
-            12.0
+            1.0
         };
 
         json results = json::array();
