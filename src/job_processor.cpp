@@ -186,8 +186,7 @@ bool isRemoteUrl(const std::string& value) {
 
 bool getUploadThingConfig(
     std::string& appId,
-    std::string& apiKey,
-    std::string& region
+    std::string& apiKey
 ) {
     const char* token = std::getenv("UPLOADTHING_TOKEN");
 
@@ -239,11 +238,8 @@ bool getUploadThingConfig(
 
         appId = config.value("appId", "");
         apiKey = config.value("apiKey", "");
-        region = config.value("region", "");
-
-        return !appId.empty() &&
-               !apiKey.empty() &&
-               !region.empty();
+        // Backend token contract contains appId and apiKey only.
+        return !appId.empty() && !apiKey.empty();
 
     } catch (...) {
         return false;
@@ -262,9 +258,8 @@ bool JobProcessor::uploadToUploadThing(
 
     std::string appId;
     std::string apiKey;
-    std::string region;
 
-    if (!getUploadThingConfig(appId, apiKey, region)) {
+    if (!getUploadThingConfig(appId, apiKey)) {
         Logger::error("UploadThing configuration is missing or invalid");
         return false;
     }
