@@ -44,19 +44,19 @@ static std::string jsonEscape(const std::string& input) {
     return output;
 }
 
-// Redis media job worker.
+// Redis Cloud media job worker.
 static void workerLoop(const std::string& url) {
     const std::string queue = "usanex:jobs:media";
     const std::string results = "usanex:jobs:media:results";
 
     while (true) {
         try {
-            Logger::info("Connecting to Redis...");
+            Logger::info("Connecting to Redis Cloud...");
 
             RedisClient redis(url);
             JobProcessor processor(redis);
 
-            Logger::info("Redis connected. Worker started.");
+            Logger::info("Redis Cloud connected. Worker started.");
 
             while (true) {
                 std::string jobJson;
@@ -73,7 +73,10 @@ static void workerLoop(const std::string& url) {
                     continue;
                 }
 
-                Logger::info("Processing job: %.200s", jobJson.c_str());
+                Logger::info(
+                    "Processing job: %.200s",
+                    jobJson.c_str()
+                );
 
                 std::string resultJson;
 
@@ -88,15 +91,28 @@ static void workerLoop(const std::string& url) {
                 try {
                     redis.lpush(results, resultJson);
                 } catch (const std::exception& e) {
-                    Logger::error("LPUSH result failed: %s", e.what());
+                    Logger::error(
+                        "LPUSH result failed: %s",
+                        e.what()
+                    );
                 }
 
-                Logger::info("Result: %.200s", resultJson.c_str());
+                Logger::info(
+                    "Result: %.200s",
+                    resultJson.c_str()
+                );
             }
 
         } catch (const std::exception& e) {
-            Logger::error("Redis worker error: %s", e.what());
-            Logger::warn("Retrying Redis connection in 5 seconds...");
+            Logger::error(
+                "Redis Cloud worker error: %s",
+                e.what()
+            );
+
+            Logger::warn(
+                "Retrying Redis Cloud connection in 5 seconds..."
+            );
+
             std::this_thread::sleep_for(std::chrono::seconds(5));
         }
     }
@@ -168,7 +184,11 @@ static int startHttpServer(int port) {
     }
 
     if (listen(server, 20) < 0) {
-        Logger::error("HTTP listen failed: %s", std::strerror(errno));
+        Logger::error(
+            "HTTP listen failed: %s",
+            std::strerror(errno)
+        );
+
         close(server);
         return -1;
     }
@@ -187,6 +207,7 @@ static int startHttpServer(int port) {
                 "HTTP accept failed: %s",
                 std::strerror(errno)
             );
+
             continue;
         }
 
@@ -218,9 +239,16 @@ static int startHttpServer(int port) {
             sendHealthResponse(client);
 
         } else if (isFeedRequest) {
-            const char* redisUrl = std::getenv("REDIS_URL");
+
+            // Feed cache reads use Redis Cloud.
+            const char* redisUrl =
+                std::getenv("REDIS_CLOUD_URL");
 
             if (!redisUrl || std::strlen(redisUrl) == 0) {
+                Logger::error(
+                    "REDIS_CLOUD_URL is not configured for feed API"
+                );
+
                 sendNotFoundResponse(client);
             } else {
                 handleFeedRequest(
@@ -243,18 +271,26 @@ static int startHttpServer(int port) {
 }
 
 int main() {
-    const char* redisUrl = std::getenv("REDIS_URL");
+
+    // All media queues and feed cache use Redis Cloud.
+    const char* redisUrl =
+        std::getenv("REDIS_CLOUD_URL");
 
     if (!redisUrl || std::strlen(redisUrl) == 0) {
-        Logger::error("REDIS_URL environment variable is not set");
+        Logger::error(
+            "REDIS_CLOUD_URL environment variable is not set"
+        );
+
         return 1;
     }
 
     int port = 10000;
+
     const char* portEnv = std::getenv("PORT");
 
     if (portEnv && std::strlen(portEnv) > 0) {
         char* end = nullptr;
+
         long parsedPort = std::strtol(portEnv, &end, 10);
 
         if (
@@ -263,7 +299,11 @@ int main() {
             parsedPort < 1 ||
             parsedPort > 65535
         ) {
-            Logger::error("Invalid PORT environment variable: %s", portEnv);
+            Logger::error(
+                "Invalid PORT environment variable: %s",
+                portEnv
+            );
+
             return 1;
         }
 
@@ -271,16 +311,18 @@ int main() {
     }
 
     Logger::info("USANEX Media Worker starting...");
+    Logger::info("Redis provider: Redis Cloud");
     Logger::info("Redis queue: usanex:jobs:media");
+    Logger::info("Redis results: usanex:jobs:media:results");
     Logger::info("HTTP port: %d", port);
 
     const std::string redisUrlCopy(redisUrl);
 
-    // Background Redis job worker.
+    // Background Redis Cloud media job worker.
     std::thread worker(workerLoop, redisUrlCopy);
     worker.detach();
 
-    // Main thread serves both health and feed endpoints.
+    // Main thread serves health and feed endpoints.
     if (startHttpServer(port) < 0) {
         Logger::error("HTTP server failed to start");
         return 1;
