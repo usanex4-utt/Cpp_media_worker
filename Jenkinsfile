@@ -2,6 +2,10 @@
 pipeline {
     agent any
 
+    environment {
+        DOCKER_EXE = 'C:\\Users\\DELL\\AppData\\Local\\Programs\\DockerDesktop\\resources\\bin\\docker.exe'
+    }
+
     options {
         timeout(time: 45, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '5'))
@@ -10,6 +14,7 @@ pipeline {
     }
 
     stages {
+
         stage('Checkout C++ Worker') {
             steps {
                 checkout scm
@@ -22,19 +27,18 @@ pipeline {
                 bat '''
                     @echo off
 
-                    where docker
-                    if errorlevel 1 (
-                        echo ERROR: Docker is not installed.
+                    if not exist "%DOCKER_EXE%" (
+                        echo ERROR: Docker executable missing.
                         exit /b 1
                     )
 
-                    docker info
-                    if errorlevel 1 (
-                        echo ERROR: Docker daemon is not running.
-                        exit /b 1
-                    )
+                    "%DOCKER_EXE%" --version
+                    if errorlevel 1 exit /b 1
 
-                    docker --version
+                    "%DOCKER_EXE%" info
+                    if errorlevel 1 exit /b 1
+
+                    echo Docker is ready.
                 '''
             }
         }
@@ -48,6 +52,8 @@ pipeline {
                         echo ERROR: CMakeLists.txt missing.
                         exit /b 1
                     )
+
+                    echo CMakeLists.txt found.
                 '''
             }
         }
@@ -57,7 +63,7 @@ pipeline {
                 bat '''
                     @echo off
 
-                    docker run --rm ^
+                    "%DOCKER_EXE%" run --rm ^
                         -v "%CD%:/workspace" ^
                         -w /workspace ^
                         ubuntu:24.04 ^
@@ -69,6 +75,22 @@ pipeline {
                     )
 
                     echo C++ compilation successful.
+                '''
+            }
+        }
+
+        stage('Verify Build') {
+            steps {
+                bat '''
+                    @echo off
+
+                    if not exist build (
+                        echo ERROR: Build directory missing.
+                        exit /b 1
+                    )
+
+                    echo Build directory verified.
+                    dir build
                 '''
             }
         }
@@ -88,9 +110,12 @@ pipeline {
                             --max-time 30 ^
                             --request POST "%HOOK%"
 
-                        if errorlevel 1 exit /b 1
+                        if errorlevel 1 (
+                            echo ERROR: Render deployment trigger failed.
+                            exit /b 1
+                        )
 
-                        echo C++ deployment triggered successfully.
+                        echo Render deployment trigger accepted.
                     '''
                 }
             }
@@ -99,7 +124,7 @@ pipeline {
 
     post {
         success {
-            echo 'UTANEXA CPP WORKER: BUILD AND DEPLOY TRIGGERED SUCCESSFULLY'
+            echo 'UTANEXA CPP WORKER: BUILD SUCCESSFUL AND RENDER DEPLOYMENT TRIGGERED.'
         }
 
         failure {
